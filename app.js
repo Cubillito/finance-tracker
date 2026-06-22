@@ -89,10 +89,29 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function loginWithGoogle() {
   const provider = new firebase.auth.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
   try {
-    await auth.signInWithRedirect(provider);
+    // Popup es el método más fiable cuando la app no está alojada en el
+    // mismo dominio que el authDomain de Firebase (Chrome bloquea el
+    // almacenamiento de terceros y signInWithRedirect no recupera la sesión).
+    await auth.signInWithPopup(provider);
   } catch (err) {
-    console.error('Error en login:', err);
+    console.error('Error en login (popup):', err);
+    // Si el usuario cerró el popup, no hacemos nada
+    if (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request') {
+      return;
+    }
+    // Si el navegador bloqueó el popup, caemos a redirect como respaldo
+    if (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment') {
+      try {
+        await auth.signInWithRedirect(provider);
+        return;
+      } catch (err2) {
+        console.error('Error en login (redirect):', err2);
+        showToast('Error al iniciar sesión: ' + err2.message, 'error');
+        return;
+      }
+    }
     showToast('Error al iniciar sesión: ' + err.message, 'error');
   }
 }
