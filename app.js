@@ -43,6 +43,24 @@ function uuidv4() {
   );
 }
 
+// El fondo de inversión se guardó históricamente como 'Inversion' (selector)
+// y como 'Inversión' (distribución de ingresos). El valor canónico es
+// 'Inversion'; al cargar se normaliza en memoria para que filtros,
+// edición y totales traten ambos igual.
+const FONDO_INVERSION = 'Inversion';
+function normalizeFondo(fondo) {
+  return fondo === 'Inversión' ? FONDO_INVERSION : fondo;
+}
+function normalizeDbFondos(data) {
+  Object.keys(data).forEach(coll => {
+    if (!Array.isArray(data[coll])) return;
+    data[coll].forEach(item => {
+      if (item && typeof item === 'object' && item.fondo === 'Inversión') item.fondo = FONDO_INVERSION;
+    });
+  });
+  return data;
+}
+
 // Escapa texto de usuario antes de insertarlo en HTML (previene XSS)
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -73,7 +91,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (user) {
       currentUser = user;
       showApp(user);
-      await loadFromFirestore();
+      const loaded = await loadFromFirestore();
+      if (!loaded) return; // cuenta sin acceso: ya se cerró la sesión con aviso
       if (!appInitialized) {
         initApp();
         appInitialized = true;
@@ -206,32 +225,8 @@ async function loadFromFirestore() {
       });
     }
 
-    db = newDb;
-    
-    // Configurar fondos
-    let confFondos = db.config.find(c => c.id === 'userFondos');
-    if (!confFondos) {
-      confFondos = { id: 'userFondos', items: ['Personal', 'U'] };
-      db.config.push(confFondos);
-      saveItem('config', confFondos);
-    }
-    window.userFondos = confFondos.items;
-
-    // Configurar categorías personalizadas
-    const confCats = db.config.find(c => c.id === 'userCategorias');
-    if (confCats && Array.isArray(confCats.items) && confCats.items.length > 0) {
-      CATEGORIAS = confCats.items;
-    } else {
-      CATEGORIAS = [...CATEGORIAS_DEFAULT];
-    }
-
-    // Configurar distribución de ingresos
-    let confDist = db.config.find(c => c.id === 'ingresosDistribucion');
-    if (confDist) {
-      window.distribucionReglas = confDist.reglas;
-    } else {
-      window.distribucionReglas = null;
-    }
+    db = normalizeDbFondos(newDb);
+    applyConfigFromDb(true);
 
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
     markSaved();
@@ -247,16 +242,56 @@ async function loadFromFirestore() {
         try { await baseRef.update(updates); } catch (e) { console.warn('Error limpiando doc:', e); }
       }, 1500);
     }
+    return true;
   } catch (err) {
     console.error('Error cargando de Firestore:', err);
+
+    // Cuenta no autorizada por las reglas de Firestore: avisar y cerrar sesión
+    // en vez de dejar la app a medio cargar.
+    if (err && err.code === 'permission-denied') {
+      const email = currentUser && currentUser.email ? ` (${currentUser.email})` : '';
+      localStorage.removeItem(STORAGE_KEY);
+      db = emptyDb();
+      await auth.signOut();
+      showToast(`Esta cuenta${email} no tiene acceso a la app.`, 'error', 8000);
+      return false;
+    }
+
+    // Otro error (p. ej. sin conexión): usar la caché local si existe
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) db = { ...emptyDb(), ...JSON.parse(raw) };
-    } catch(e) {}
+      db = normalizeDbFondos(raw ? { ...emptyDb(), ...JSON.parse(raw) } : emptyDb());
+    } catch(e) { db = emptyDb(); }
+    applyConfigFromDb(false);
     markUnsaved();
+    showToast('No se pudo conectar con la nube. Mostrando datos guardados en este dispositivo.', 'warning', 6000);
+    return true;
   } finally {
     hideSkeleton();
   }
+}
+
+// Aplica fondos, categorías y distribución desde db.config.
+// persistDefaults: si faltan los fondos, guardar los predeterminados en Firestore.
+function applyConfigFromDb(persistDefaults) {
+  let confFondos = db.config.find(c => c.id === 'userFondos');
+  if (!confFondos || !Array.isArray(confFondos.items) || confFondos.items.length === 0) {
+    confFondos = { id: 'userFondos', items: ['Personal', 'U'] };
+    db.config = db.config.filter(c => c.id !== 'userFondos');
+    db.config.push(confFondos);
+    if (persistDefaults) saveItem('config', confFondos).catch(e => console.warn('No se pudieron guardar los fondos:', e));
+  }
+  window.userFondos = confFondos.items;
+
+  const confCats = db.config.find(c => c.id === 'userCategorias');
+  if (confCats && Array.isArray(confCats.items) && confCats.items.length > 0) {
+    CATEGORIAS = confCats.items;
+  } else {
+    CATEGORIAS = [...CATEGORIAS_DEFAULT];
+  }
+
+  const confDist = db.config.find(c => c.id === 'ingresosDistribucion');
+  window.distribucionReglas = confDist ? (confDist.reglas || []).map(r => ({ ...r, fondo: normalizeFondo(r.fondo) })) : null;
 }
 
 async function saveToFirestore() {
@@ -318,56 +353,103 @@ window.exportToFile = exportToFile;
 
 // Valida y normaliza un data.json importado: solo colecciones conocidas,
 // solo arrays de objetos, y cada item con un id válido.
+// Devuelve solo las colecciones que vienen en el archivo (las demás se dejan intactas).
 function sanitizeImportedData(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     throw new Error('El archivo no tiene el formato esperado');
   }
-  const clean = emptyDb();
-  Object.keys(clean).forEach(coll => {
+  const clean = {};
+  Object.keys(emptyDb()).forEach(coll => {
     if (!Array.isArray(data[coll])) return;
     clean[coll] = data[coll]
       .filter(item => item && typeof item === 'object' && !Array.isArray(item))
       .map(item => ({ ...item, id: (typeof item.id === 'string' && item.id) ? item.id : uuidv4() }));
   });
-  return clean;
+  if (Object.keys(clean).length === 0) {
+    throw new Error('El archivo no contiene ninguna colección reconocida');
+  }
+  return normalizeDbFondos(clean);
+}
+
+async function readJsonFile() {
+  if (window.showOpenFilePicker) {
+    const [handle] = await window.showOpenFilePicker({
+      types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }],
+    });
+    const file = await handle.getFile();
+    return JSON.parse(await file.text());
+  }
+  return new Promise((resolve, reject) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json';
+    input.onchange = async () => {
+      try {
+        const file = input.files[0];
+        if (!file) { const e = new Error('Sin archivo'); e.name = 'AbortError'; throw e; }
+        resolve(JSON.parse(await file.text()));
+      } catch (e) { reject(e); }
+    };
+    input.click();
+  });
+}
+
+// Reemplaza en Firestore las colecciones dadas: escribe los items nuevos y
+// borra los documentos que ya no están (antes reaparecían al recargar).
+async function replaceCollectionsInFirestore(imported) {
+  const baseRef = firestore.collection('users').doc(currentUser.uid);
+  const ops = [];
+  for (const coll of Object.keys(imported)) {
+    const keepIds = new Set(imported[coll].map(i => i.id));
+    const snapshot = await baseRef.collection(coll).get();
+    snapshot.docs.forEach(doc => {
+      if (!keepIds.has(doc.id)) ops.push({ type: 'delete', ref: doc.ref });
+    });
+    imported[coll].forEach(item => ops.push({ type: 'set', ref: baseRef.collection(coll).doc(item.id), item }));
+  }
+  for (let i = 0; i < ops.length; i += 450) {
+    const batch = firestore.batch();
+    ops.slice(i, i + 450).forEach(op => {
+      if (op.type === 'delete') batch.delete(op.ref);
+      else batch.set(op.ref, op.item);
+    });
+    await batch.commit();
+  }
 }
 
 async function importFromFile() {
+  let imported;
   try {
-    if (window.showOpenFilePicker) {
-      const [handle] = await window.showOpenFilePicker({
-        types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }],
-      });
-      const file = await handle.getFile();
-      const data = JSON.parse(await file.text());
-      db = sanitizeImportedData(data);
-    } else {
-      await new Promise((resolve, reject) => {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.json';
-        input.onchange = async () => {
-          try {
-            const file = input.files[0];
-            if (file) {
-              const data = JSON.parse(await file.text());
-              db = sanitizeImportedData(data);
-            }
-            resolve();
-          } catch (e) { reject(e); }
-        };
-        input.click();
-      });
-    }
-    await saveToFirestore();
-    refreshViews();
-    showToast('Datos importados y sincronizados con la nube', 'success');
+    imported = sanitizeImportedData(await readJsonFile());
   } catch (err) {
     if (err.name !== 'AbortError') {
       console.error(err);
       showToast('No se pudo importar el archivo: ' + err.message, 'error');
     }
+    return;
   }
+
+  const resumen = Object.keys(imported).map(c => `${c} (${imported[c].length})`).join(', ');
+  showConfirmToast(
+    `Esto REEMPLAZARÁ en la nube: ${resumen}. Lo que no esté en el archivo se borrará de esas colecciones.`,
+    async () => {
+      try {
+        markUnsaved();
+        await replaceCollectionsInFirestore(imported);
+        await loadFromFirestore(); // recarga datos y configuración (fondos, categorías)
+        refreshCategoriasSelects();
+        populateFilterRegFondo();
+        refreshViews();
+        showToast('Datos importados y sincronizados con la nube', 'success');
+      } catch (err) {
+        console.error(err);
+        markUnsaved();
+        showToast('No se pudo importar el archivo: ' + err.message, 'error');
+      }
+    },
+    null,
+    'Sí, reemplazar'
+  );
 }
 window.importFromFile = importFromFile;
 
@@ -1465,7 +1547,7 @@ function setupRegistroModals() {
 
     // Si es ingreso con distribución por fondo (lee inputs inline del panel)
     if (distribuir && !isEdit) {
-      const fondos = [...(window.userFondos || []), 'Ahorro', 'Inversión'];
+      const fondos = getFondosDistribuibles().map(f => f.value);
       let total = 0;
       const reglas = fondos.map((fondo, idx) => {
         const inp = document.getElementById('txDistPct_' + idx);
@@ -1527,7 +1609,13 @@ function setupRegistroModals() {
 
     if (isEdit) {
       const idx = targetArr.findIndex(x => x.id === id);
-      if (idx !== -1) targetArr[idx] = obj;
+      if (idx !== -1) {
+        // Conservar marcas que el formulario no muestra (p. ej. si vino de una plantilla recurrente)
+        const prev = targetArr[idx];
+        if (prev.recurrente) obj.recurrente = prev.recurrente;
+        if (prev.recurrenteId) obj.recurrenteId = prev.recurrenteId;
+        targetArr[idx] = obj;
+      }
     } else {
       targetArr.push(obj);
     }
@@ -1660,10 +1748,10 @@ function openTxModal(context, editObj = null) {
     if (context === 'gasto') {
       document.getElementById('txDonde').value = editObj.donde;
       document.getElementById('txCat').value = editObj.categoria;
-      document.getElementById('txFondo').value = editObj.fondo;
+      setFondoSelectValue(dFondo, editObj.fondo);
       document.getElementById('txCredito').checked = editObj.credito;
     } else if (context === 'ingreso') {
-      document.getElementById('txFondo').value = editObj.fondo;
+      setFondoSelectValue(dFondo, editObj.fondo);
     }
     document.getElementById('txNota').value = editObj.nota || '';
   } else {
@@ -1671,6 +1759,21 @@ function openTxModal(context, editObj = null) {
   }
 
   document.getElementById('modalTx').classList.add('active');
+}
+
+// Selecciona el fondo de un registro en el <select>. Si el fondo ya no existe
+// (p. ej. se eliminó de la configuración) se agrega como opción para que al
+// guardar no se mueva el registro a otro fondo sin avisar.
+function setFondoSelectValue(select, fondo) {
+  if (!select || !fondo) return;
+  const value = normalizeFondo(fondo);
+  if (![...select.options].some(o => o.value === value)) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = value;
+    select.appendChild(opt);
+  }
+  select.value = value;
 }
 
 window.editTx = function(id, type) {
@@ -1928,22 +2031,45 @@ function setupRecurrentesModales() {
       return;
     }
     
-    const items = activos.map(a => `${a.descripcion} (${formatMoney(a.monto)})`).join(', ');
-    showConfirmToast(`¿Aplicar ${activos.length} transacciones recurrentes? (${items})`, async () => {
+    // Evitar duplicados: cada transacción aplicada guarda el id de su plantilla.
+    const d0 = new Date();
+    const mesActual = `${d0.getFullYear()}-${String(d0.getMonth() + 1).padStart(2, '0')}`;
+    const aplicadasMes = [...db.gastos, ...db.ingresos]
+      .filter(t => t && t.recurrente && t.fecha && t.fecha.startsWith(mesActual));
+    const idsAplicados = new Set(aplicadasMes.map(t => t.recurrenteId).filter(Boolean));
+    // Registros antiguos (sin recurrenteId): se reconocen por descripción y monto
+    const legacy = aplicadasMes.filter(t => !t.recurrenteId);
+    const yaAplicada = rec => idsAplicados.has(rec.id) ||
+      legacy.some(t => t.descripcion === rec.descripcion && Number(t.monto) === Number(rec.monto));
+
+    const pendientes = activos.filter(r => !yaAplicada(r));
+    const omitidas = activos.length - pendientes.length;
+    if (pendientes.length === 0) {
+      showToast('Todas las plantillas activas ya se aplicaron este mes', 'info');
+      return;
+    }
+
+    const items = pendientes.map(a => `${a.descripcion} (${formatMoney(a.monto)})`).join(', ');
+    const nota = omitidas > 0 ? ` Se omiten ${omitidas} ya aplicada${omitidas > 1 ? 's' : ''} este mes.` : '';
+    showConfirmToast(`¿Aplicar ${pendientes.length} transacciones recurrentes? (${items})${nota}`, async () => {
       const d = new Date();
       const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
       const nuevosGastos = [];
       const nuevosIngresos = [];
 
-      activos.forEach(rec => {
+      pendientes.forEach(rec => {
         let nTx = {
           id: uuidv4(),
           fecha: todayStr,
+          montoOriginal: rec.montoOriginal || rec.monto,
+          moneda: rec.moneda || 'CLP',
+          tasaCambio: rec.tasaCambio || 1,
           monto: rec.monto,
           descripcion: rec.descripcion,
           fondo: rec.fondo,
-          recurrente: true
+          recurrente: true,
+          recurrenteId: rec.id
         };
         if (rec.tipo === 'gasto') {
           nTx.donde = rec.donde;
@@ -1961,7 +2087,7 @@ function setupRecurrentesModales() {
         if (nuevosGastos.length > 0) await syncData('add', 'gastos', nuevosGastos);
         if (nuevosIngresos.length > 0) await syncData('add', 'ingresos', nuevosIngresos);
         if (nuevosGastos.length === 0 && nuevosIngresos.length === 0) refreshViews();
-        showToast(`${activos.length} transacciones recurrentes aplicadas`, 'success');
+        showToast(`${pendientes.length} transacciones recurrentes aplicadas`, 'success');
       } catch(err) {
         showToast('Error al aplicar recurrentes: ' + err.message, 'error');
       }
@@ -2034,7 +2160,7 @@ window.editRecurrente = function(id) {
     toggleTasaCambio('rec');
   }
 
-  document.getElementById('recFondo').value = r.fondo;
+  setFondoSelectValue(document.getElementById('recFondo'), r.fondo);
   document.getElementById('recActivo').checked = r.activo;
 
   if (r.tipo === 'gasto') {
@@ -2223,19 +2349,19 @@ function renderStatsAnuales() {
   let monthAhorro = new Array(12).fill(0);
 
   // Parsear db para año actual
-  db.ingresos.filter(i => i.fecha.startsWith(year)).forEach(i => {
+  db.ingresos.filter(i => i && i.fecha && i.fecha.startsWith(year)).forEach(i => {
     let m = parseInt(i.fecha.split('-')[1]) - 1;
     monthIngresos[m] += Number(i.monto);
   });
-  db.gastos.filter(g => g.fecha.startsWith(year)).forEach(g => {
+  db.gastos.filter(g => g && g.fecha && g.fecha.startsWith(year)).forEach(g => {
     let m = parseInt(g.fecha.split('-')[1]) - 1;
     monthGastos[m] += Number(g.monto);
   });
-  db.ahorros.filter(a => a.fecha.startsWith(year)).forEach(a => {
+  db.ahorros.filter(a => a && a.fecha && a.fecha.startsWith(year)).forEach(a => {
     let m = parseInt(a.fecha.split('-')[1]) - 1;
     monthAhorro[m] += Number(a.monto);
   });
-  db.ingresos.filter(i => i.fecha.startsWith(year) && i.fondo === 'Ahorro').forEach(i => {
+  db.ingresos.filter(i => i && i.fecha && i.fecha.startsWith(year) && i.fondo === 'Ahorro').forEach(i => {
     let m = parseInt(i.fecha.split('-')[1]) - 1;
     monthAhorro[m] += Number(i.monto);
   });
@@ -2278,11 +2404,11 @@ function renderStatsAnuales() {
 
   // Chart 3: Inversión Acumulada
   let monthInversion = new Array(12).fill(0);
-  db.inversiones.filter(i => i.fecha.startsWith(year)).forEach(i => {
+  db.inversiones.filter(i => i && i.fecha && i.fecha.startsWith(year)).forEach(i => {
     let m = parseInt(i.fecha.split('-')[1]) - 1;
     monthInversion[m] += Number(i.monto);
   });
-  db.ingresos.filter(i => i.fecha.startsWith(year) && (i.fondo === 'Inversion' || i.fondo === 'Inversión')).forEach(i => {
+  db.ingresos.filter(i => i && i.fecha && i.fecha.startsWith(year) && (i.fondo === 'Inversion' || i.fondo === 'Inversión')).forEach(i => {
     let m = parseInt(i.fecha.split('-')[1]) - 1;
     monthInversion[m] += Number(i.monto);
   });
@@ -2324,7 +2450,7 @@ function renderStatsAnuales() {
 
   // Top 5 categorias
   let cMap = {};
-  db.gastos.filter(g => g.fecha.startsWith(year)).forEach(g => {
+  db.gastos.filter(g => g && g.fecha && g.fecha.startsWith(year)).forEach(g => {
     let c = g.categoria || 'Sin categoría';
     cMap[c] = (cMap[c] || 0) + Number(g.monto);
   });
@@ -2699,7 +2825,7 @@ window.renameFondoConfig = async function(idx) {
     window.userFondos[idx] = newName;
     
     markUnsaved();
-    const collections = ['ingresos', 'gastos', 'recurrentes', 'deudas'];
+    const collections = ['ingresos', 'gastos', 'recurrentes', 'deudas', 'presupuestos'];
     const promises = [];
     collections.forEach(coll => {
       db[coll].forEach(item => {
@@ -2709,7 +2835,15 @@ window.renameFondoConfig = async function(idx) {
         }
       });
     });
-    
+
+    // La regla de distribución de ingresos guarda el nombre del fondo
+    const confDist = db.config.find(c => c.id === 'ingresosDistribucion');
+    if (confDist && Array.isArray(confDist.reglas) && confDist.reglas.some(r => r.fondo === oldName)) {
+      confDist.reglas = confDist.reglas.map(r => r.fondo === oldName ? { ...r, fondo: newName } : r);
+      window.distribucionReglas = confDist.reglas;
+      promises.push(saveItem('config', confDist));
+    }
+
     try {
       await Promise.all(promises);
       await saveConfigChange();
@@ -2933,19 +3067,19 @@ function _populateDistribuirInputs() {
   if (!container) return;
 
   // Todos los fondos disponibles para ingresos (igual que el selector de fondo)
-  const fondos = [...(window.userFondos || []), 'Ahorro', 'Inversión'];
+  const fondos = getFondosDistribuibles();
   // Prefill desde regla guardada si existe
   const reglas = window.distribucionReglas || [];
 
   container.innerHTML = '';
   fondos.forEach((fondo, idx) => {
-    const regla = reglas.find(r => r.fondo === fondo);
+    const regla = reglas.find(r => r.fondo === fondo.value);
     const pct = regla ? regla.porcentaje : 0;
 
     const row = document.createElement('div');
     row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:0.8rem;';
     row.innerHTML = `
-      <label style="font-weight:500; flex:1; font-size:0.9rem;">${escapeHtml(fondo)}</label>
+      <label style="font-weight:500; flex:1; font-size:0.9rem;">${escapeHtml(fondo.label)}</label>
       <div style="display:flex; align-items:center; gap:0.4rem;">
         <input type="number" id="txDistPct_${idx}" class="form-control"
                min="0" max="100" step="0.1" value="${Number(pct) || 0}"
@@ -2960,8 +3094,18 @@ function _populateDistribuirInputs() {
   updateDistribuirTxTotal();
 }
 
+// Fondos a los que se puede repartir un ingreso: los del usuario + Ahorro + Inversión.
+// value es lo que se guarda; label es lo que se muestra.
+function getFondosDistribuibles() {
+  return [
+    ...(window.userFondos || []).map(f => ({ value: f, label: f })),
+    { value: 'Ahorro', label: 'Ahorro' },
+    { value: FONDO_INVERSION, label: 'Inversión' }
+  ];
+}
+
 window.updateDistribuirTxTotal = function() {
-  const fondos = [...(window.userFondos || []), 'Ahorro', 'Inversión'];
+  const fondos = getFondosDistribuibles();
   let total = 0;
   fondos.forEach((fondo, idx) => {
     const inp = document.getElementById('txDistPct_' + idx);
